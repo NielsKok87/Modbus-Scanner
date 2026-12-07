@@ -15,6 +15,7 @@ CRGB leds[NUM_LEDS];
 #define MODBUS_TX_PIN 21  // GPIO 21 for TX (adjust for your wiring)
 #define MODBUS_DE_PIN -1   // GPIO 2 for DE/RE (Direction Enable - optional, set to -1 if not used)
 #define MODBUS_BAUD 9600  // Common Modbus RTU baud rate
+#define MODBUS_MAX_BAUD 19200
 
 // Modbus slave configuration
 #define SLAVE_ID 1        // Default slave ID, change as needed
@@ -58,6 +59,8 @@ void showMainMenu();
 void setLEDStatus(LEDStatus status, bool animate = true);
 void ledStatusMessage(LEDStatus status, const char* message);
 void analyzeTECHeatPump(uint8_t slaveId);
+void rawModbusDiagnostic();
+void sweepModbusSettings();
 
 // Variables for periodic reading
 unsigned long lastModbusRead = 0;
@@ -255,17 +258,18 @@ void setup() {
 
 void showMainMenu() {
   Serial.println("\n📋 MAIN MENU - Choose an option:");
+  Serial.println("0. Raw Modbus response diagnostic (read-only)");
   Serial.println("1. Auto-detect device (recommended)");
   Serial.println("2. Manual device scan (all slave IDs)");
   Serial.println("3. Test specific slave ID");
-  Serial.println("4. Test different baud rates");
+  Serial.println("4. Sweep baud rates and serial formats (raw responses)");
   Serial.println("5. Read specific registers");
   Serial.println("6. TEC QRS11 Heat Pump analysis");
   Serial.println("7. Show current configuration");
   Serial.println("8. Change settings");
   Serial.println("9. Help/Troubleshooting");
   Serial.println("\n⚠️  NOTE: Write operations disabled for safety");
-  Serial.println("Type a number (1-9) and press Enter:");
+  Serial.println("Type a number (0-9) and press Enter:");
 }
 
 void handleSerialInput() {
@@ -273,10 +277,13 @@ void handleSerialInput() {
     String input = Serial.readStringUntil('\n');
     input.trim();
     
-    if (input.length() == 1 && input.charAt(0) >= '1' && input.charAt(0) <= '9') {
+    if (input.length() == 1 && input.charAt(0) >= '0' && input.charAt(0) <= '9') {
       int choice = input.toInt();
       
       switch (choice) {
+        case 0:
+          rawModbusDiagnostic();
+          break;
         case 1:
           Serial.println("\n🔍 Starting auto-detection...");
           detectModbusDevice();
@@ -292,7 +299,7 @@ void handleSerialInput() {
           break;
           
         case 4:
-          testDifferentBaudRates();
+          sweepModbusSettings();
           break;
           
         case 5:
@@ -331,12 +338,160 @@ void handleSerialInput() {
           break;
       }
     } else {
-      Serial.println("❌ Please enter a single digit (1-9).");
+      Serial.println("❌ Please enter a single digit (0-9).");
     }
     
     Serial.println("\n" + String('-', 40));
     showMainMenu();
   }
+}
+
+uint16_t rawModbusCrc(const uint8_t* data, size_t length) {
+  uint16_t crc = 0xFFFF;
+  for (size_t index = 0; index < length; index++) {
+    crc ^= data[index];
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+    }
+  }
+  return crc;
+}
+
+bool readDiagnosticNumber(const char* prompt, uint32_t minimum, uint32_t maximum, uint32_t& value) {
+  Serial.println(prompt);
+  while (!Serial.available()) delay(10);
+  String input = Serial.readStringUntil('\n');
+  input.trim();
+  if (input.length() == 0) return false;
+  for (unsigned int index = 0; index < input.length(); index++) {
+    if (input.charAt(index) < '0' || input.charAt(index) > '9') return false;
+  }
+  char* end;
+  unsigned long parsed = strtoul(input.c_str(), &end, 10);
+  if (*end != '\0' || parsed < minimum || parsed > maximum) return false;
+  value = parsed;
+  return true;
+}
+
+bool diagnosticStopRequested() {
+  while (Serial.available()) {
+    char input = Serial.read();
+    if (input == 'x' || input == 'X') return true;
+  }
+  return false;
+}
+
+bool sendRawModbusRequest(uint32_t baud, uint32_t format, uint32_t slave,
+                          uint32_t function, uint32_t address, uint32_t quantity,
+                          bool allowStop) {
+  uint8_t request[] = {
+    static_cast<uint8_t>(slave), static_cast<uint8_t>(function),
+    static_cast<uint8_t>(address >> 8), static_cast<uint8_t>(address),
+    static_cast<uint8_t>(quantity >> 8), static_cast<uint8_t>(quantity), 0, 0
+  };
+  uint16_t crc = rawModbusCrc(request, 6);
+  request[6] = crc & 0xFF;
+  request[7] = crc >> 8;
+
+  Serial1.end();
+  Serial1.begin(baud, format, MODBUS_RX_PIN, MODBUS_TX_PIN);
+  while (Serial1.available()) Serial1.read();
+  Serial.print("TX (hex):");
+  for (size_t index = 0; index < sizeof(request); index++) Serial.printf(" %02X", request[index]);
+  Serial.println();
+  preTransmission();
+  Serial1.write(request, sizeof(request));
+  Serial1.flush();
+  postTransmission();
+
+  uint8_t response[256];
+  size_t received = 0;
+  bool overflow = false;
+  bool stopped = false;
+  unsigned long started = millis();
+  while (millis() - started < 2000) {
+    while (Serial1.available()) {
+      uint8_t byte = Serial1.read();
+      if (received < sizeof(response)) response[received++] = byte;
+      else overflow = true;
+    }
+    if (allowStop && diagnosticStopRequested()) {
+      stopped = true;
+      break;
+    }
+    delay(1);
+  }
+
+  if (received == 0) {
+    Serial.println(stopped ? "RX: no bytes received before stopping." : "RX: no bytes received within 2 seconds.");
+    return !stopped;
+  }
+  Serial.printf("RX (%u bytes%s, hex):", static_cast<unsigned int>(received), overflow ? "+, truncated" : "");
+  for (size_t index = 0; index < received; index++) Serial.printf(" %02X", response[index]);
+  Serial.println();
+  Serial.println("RX can include local adapter echo or other bus traffic; bytes alone do not prove a heat pump response.");
+  if (!overflow && received >= 4) {
+    uint16_t expectedCrc = rawModbusCrc(response, received - 2);
+    uint16_t receivedCrc = response[received - 2] | (static_cast<uint16_t>(response[received - 1]) << 8);
+    Serial.printf("CRC for captured bytes: %s (received %04X, calculated %04X)\n",
+                  receivedCrc == expectedCrc ? "valid" : "INVALID", receivedCrc, expectedCrc);
+  } else {
+    Serial.println("CRC not checked: capture is too short or truncated.");
+  }
+  return !stopped;
+}
+
+void rawModbusDiagnostic() {
+  uint32_t baud, format, slave, function, address, quantity;
+  if (!readDiagnosticNumber("Baud rate (1200-19200):", 1200, MODBUS_MAX_BAUD, baud) ||
+      !readDiagnosticNumber("Serial format (1=8N1, 2=8E1, 3=8E2, 4=8O1, 5=8N2, 6=8O2):", 1, 6, format) ||
+      !readDiagnosticNumber("Slave ID (1-247):", 1, 247, slave) ||
+      !readDiagnosticNumber("Read function (1=coils, 2=discrete inputs, 3=holding registers, 4=input registers):", 1, 4, function) ||
+      !readDiagnosticNumber("Start address on the wire (0-65535):", 0, 65535, address) ||
+      !readDiagnosticNumber("Quantity (1-125 registers or 1-2000 bits):", 1, function <= 2 ? 2000 : 125, quantity) ||
+      address + quantity > 65536) {
+    Serial.println("Invalid input or address range; no request sent.");
+    return;
+  }
+
+  const uint32_t formats[] = {SERIAL_8N1, SERIAL_8E1, SERIAL_8E2, SERIAL_8O1, SERIAL_8N2, SERIAL_8O2};
+  sendRawModbusRequest(baud, formats[format - 1], slave, function, address, quantity, false);
+}
+
+void sweepModbusSettings() {
+  uint32_t interval;
+  if (!readDiagnosticNumber("Pause after each 2-second response window in ms (100-60000):", 100, 60000, interval)) {
+    Serial.println("Invalid interval; no request sent.");
+    return;
+  }
+
+  const uint32_t baudRates[] = {9600, 1200, 2400, 4800, 19200};
+  const struct { uint32_t config; const char* name; } formats[] = {
+    {SERIAL_8N2, "8N2"}, {SERIAL_8N1, "8N1"}, {SERIAL_8E1, "8E1"},
+    {SERIAL_8E2, "8E2"}, {SERIAL_8O1, "8O1"}, {SERIAL_8O2, "8O2"}
+  };
+  Serial.println("Sweeping 30 combinations once; slave 2, function 3, address 0, quantity 1.");
+  Serial.println("Send x and Enter to stop. RX may contain adapter echo or other bus traffic.");
+  for (size_t baudIndex = 0; baudIndex < sizeof(baudRates) / sizeof(baudRates[0]); baudIndex++) {
+    for (size_t formatIndex = 0; formatIndex < sizeof(formats) / sizeof(formats[0]); formatIndex++) {
+      Serial.printf("\nTesting %lu baud, %s\n", static_cast<unsigned long>(baudRates[baudIndex]), formats[formatIndex].name);
+      if (!sendRawModbusRequest(baudRates[baudIndex], formats[formatIndex].config, 2, 3, 0, 1, true)) {
+        Serial.println("Sweep stopped.");
+        return;
+      }
+      if (baudIndex == sizeof(baudRates) / sizeof(baudRates[0]) - 1 &&
+          formatIndex == sizeof(formats) / sizeof(formats[0]) - 1) break;
+      unsigned long pauseStarted = millis();
+      while (millis() - pauseStarted < interval) {
+        if (diagnosticStopRequested()) {
+          Serial.println("Sweep stopped.");
+          return;
+        }
+        delay(10);
+      }
+    }
+  }
+  Serial.println("Sweep complete.");
 }
 
 void testSpecificSlaveId() {
@@ -457,7 +612,7 @@ void changeSettingsInteractive() {
   Serial.println("\n⚙️ CHANGE SETTINGS:");
   Serial.println("Note: This only changes runtime settings, not permanent configuration.");
   
-  Serial.println("\nEnter new baud rate (or press Enter to keep current):");
+  Serial.println("\nEnter new baud rate (maximum 19200, or press Enter to keep current):");
   while (!Serial.available()) delay(10);
   String baudInput = Serial.readStringUntil('\n');
   baudInput.trim();
@@ -470,7 +625,7 @@ void changeSettingsInteractive() {
   uint32_t newBaud = baudInput.length() > 0 ? baudInput.toInt() : MODBUS_BAUD;
   uint8_t newSlaveId = slaveInput.length() > 0 ? slaveInput.toInt() : SLAVE_ID;
   
-  if (newBaud > 0 && newSlaveId > 0 && newSlaveId <= 247) {
+  if (newBaud > 0 && newBaud <= MODBUS_MAX_BAUD && newSlaveId > 0 && newSlaveId <= 247) {
     changeModbusSettings(newBaud, newSlaveId);
   } else {
     Serial.println("❌ Invalid settings. No changes made.");
@@ -762,9 +917,6 @@ bool autoDetectBaudRate(uint8_t slaveId, uint32_t* detectedBaud) {
   uint32_t baudRates[] = {
     9600,   // Most common
     19200,  // Common
-    38400,  // Common
-    57600,  // Less common
-    115200, // High speed
     4800,   // Older devices
     2400,   // Very old devices
     1200    // Very rare

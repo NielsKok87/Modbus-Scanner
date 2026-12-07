@@ -6,7 +6,7 @@ Een geavanceerde, interactieve Modbus RTU master implementatie voor ESP32 C3 mic
 
 ### 🔧 **Automatische Device Detectie**
 - **Intelligente Auto-detectie**: Automatisch detecteren van Modbus apparaten met optimale instellingen
-- **Baud Rate Detectie**: Test 8 verschillende baud rates (1200-115200 bps)
+- **Baud Rate Detectie**: Test 5 verschillende baud rates (1200-19200 bps)
 - **Serial Configuratie Detectie**: Automatische detectie van parity, data bits en stop bits
 - **Multi-fase Scanning**: Gestructureerde aanpak voor maximale compatibiliteit
 
@@ -33,7 +33,7 @@ Een geavanceerde, interactieve Modbus RTU master implementatie voor ESP32 C3 mic
 1. **Auto-detect device** (Aanbevolen) - Volledige automatische detectie
 2. **Manual device scan** - Scan alle Slave IDs handmatig
 3. **Test specific slave ID** - Test individuele apparaten
-4. **Test different baud rates** - Baud rate diagnostics
+4. **Sweep baud rates and serial formats** - Ruwe responses testen
 5. **Read specific registers** - Targeted register reading
 6. **TEC QRS11 Heat Pump analysis** - Dedicated warmtepomp diagnostics 🔥
 7. **Show current configuration** - Systeemstatus weergave
@@ -60,7 +60,7 @@ Een geavanceerde, interactieve Modbus RTU master implementatie voor ESP32 C3 mic
 GPIO 10  → WS2812 LED Data Pin
 GPIO 20  → Modbus RX Pin
 GPIO 21  → Modbus TX Pin
-GPIO 2   → DE/RE Pin (optioneel voor RS485)
+GPIO 2   → Voorbeeld DE/RE-pin (optioneel; standaard uitgeschakeld)
 GND      → Common Ground
 3.3V/5V  → Power Supply
 ```
@@ -78,7 +78,7 @@ GND      → Common Ground
 | **Framework** | Arduino |
 | **Modbus Library** | ModbusMaster v2.0.1 |
 | **LED Library** | FastLED v3.6.0 |
-| **Baud Rates** | 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200 |
+| **Modbus Baud Rates** | 1200, 2400, 4800, 9600, 19200 |
 | **Serial Formats** | 8N1, 8E1, 8E2 (TEC), 8O1, 8N2, 7E1, 7O1 |
 | **Slave ID Range** | 1-247 |
 | **Monitor Speed** | 115200 bps |
@@ -149,11 +149,26 @@ Voor RS485 communicatie:
 
 1. **Power On**: ESP32 start met blauwe LED (ready)
 2. **Open Serial Monitor**: 115200 baud
-3. **Selecteer Optie 1**: "Auto-detect device" (aanbevolen)
-4. **Volg LED Status**:
-   - 🟣 Scanning in progress
-   - ✅ Device found
-   - 🔴 No device found
+3. **Selecteer Optie 0**: "Raw Modbus response diagnostic"
+4. **Voer de communicatie-instellingen en een leesverzoek in** en bekijk de TX- en RX-bytes
+
+### Ruwe Modbus-diagnose voor de QAW
+
+Kies menuoptie **0** om een eenmalig read-only verzoek te versturen en alle ontvangen bytes in hex te tonen, ook bij een ongeldige CRC of een onvolledig antwoord. De test wacht twee seconden en toont maximaal 256 bytes. De CRC-controle geldt voor de volledige capture; echo of meerdere frames kunnen die controle beïnvloeden.
+
+Voer achtereenvolgens de baudrate, het seriële formaat, de slave-ID, de leesfunctie (1-4), het startadres op de draad en het aantal registers of bits in. Gebruik de instellingen en adressering uit de documentatie van de QAW; het weergegeven registeradres kan afwijken van het adres op de draad. De bestaande QRS11-analyse bij optie 6 is niet bedoeld als QAW-registerkaart.
+
+Open de seriële monitor op 115200 baud en kies een regelafsluiting met newline. Vergelijk `TX` en `RX`: sommige RS485-adapters echoën het verzoek en ander busverkeer kan ook zichtbaar zijn. Ontvangen bytes bewijzen dus niet vanzelf dat de warmtepomp heeft geantwoord. Geen bytes betekent dat er binnen de wachttijd niets is ontvangen, niet noodzakelijk dat de warmtepomp defect is.
+
+Controleer bij geen antwoord de voeding, RX/TX, RS485 A/B, gemeenschappelijke massa, slave-ID en seriële instellingen. In de firmware staat `MODBUS_DE_PIN` op `-1`: dat werkt alleen met een adapter die de zendrichting automatisch regelt of op een andere manier correct wordt aangestuurd. Heeft de adapter een externe DE/RE-aansturing nodig, sluit die dan aan en stel de juiste GPIO in. Gebruik geen twee Modbus-masters tegelijkertijd op dezelfde bus.
+
+### Automatisch communicatie-instellingen testen
+
+Menuoptie **4** test eenmalig 30 combinaties: 1200, 2400, 4800, 9600 en 19200 baud, telkens met 8N1, 8N2, 8E1, 8E2, 8O1 en 8O2. De eerste poging gebruikt de opgegeven QAW-instelling: **9600 baud, 8N2, slave-ID 2**.
+
+Elke poging leest één holding register op testadres 0 met functie 3. De scanner toont de verzonden en ontvangen bytes, ook als het antwoord onvolledig is of de CRC niet klopt. Na twee seconden luisteren volgt de ingestelde extra pauze van 100 tot 60000 ms. Met `x` en Enter kun je de scan stoppen. De scan gaat ook na ontvangen bytes door; noteer de combinatie waarbij een mogelijke reactie verschijnt.
+
+Niet elk apparaat geeft een foutmelding voor een onbekend register of een niet-ondersteund verzoek. Geen antwoord bewijst daarom niet dat de baudrate verkeerd is. Bij verkeerde seriële instellingen kan de UART bytes ook missen voordat de software ze ziet. Controleer de bekabeling en aansturing en probeer met optie 0 een adres en functie uit de QAW-documentatie. Echo en ander busverkeer kunnen op een antwoord lijken.
 
 ### **TEC QRS11 Heat Pump Quick Start**
 
@@ -181,7 +196,7 @@ Phase 4: Device information gathering
 ### **Handmatige Configuratie**
 ```
 Menu Option 8: Change Settings
-→ Baud Rate: 9600, 19200, 38400...
+→ Baud Rate: 9600, 19200...
 → Slave ID: 1-247
 → Runtime configuratie (niet permanent)
 ```
